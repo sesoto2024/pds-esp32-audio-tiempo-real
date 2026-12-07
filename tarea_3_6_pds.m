@@ -1,26 +1,22 @@
-% =========================================================
-% TABLA COMPARATIVA EN VIVO: FIR-64 vs IIR-B4 (ESP32-S3)
-% =========================================================
+
 clear; clc; close all;
 
-port     = "COM3";   % Cambia si tu ESP32 usa otro puerto COM
+port     = "COM3";   
 baudRate = 115200;
 
 Fs        = 16000;
 numBins   = 127;
-numMeta   = 6;       % f_peak, max_db_x, diff_fir, diff_iir, fir_us, iir_us
+numMeta   = 6;     
 fc_hz     = 1000;
 
-FIR_ORDER = 64;      % 65 taps
-IIR_ORDER = 4;       % 2 biquads SOS
+FIR_ORDER = 64;      
+IIR_ORDER = 4;      
 
-% Diseño IIR de referencia para calcular retardo de grupo exacto en f_peak
+
 [b_iir, a_iir] = butter(IIR_ORDER, fc_hz / (Fs / 2), 'low');
 retardo_fir_ms = ((FIR_ORDER / 2) / Fs) * 1000; % Constante: 32 muestras = 2.00 ms
 
-% ---------------------------------------------------------
-% INTERFAZ GRÁFICA (SOLO TABLA EN TIEMPO REAL)
-% ---------------------------------------------------------
+
 fig = figure('Name', 'Tabla Comparativa en Vivo: FIR-64 vs IIR-B4 (ESP32-S3)', ...
              'Color', 'w', 'Position', [150, 200, 1020, 320]);
 
@@ -47,9 +43,7 @@ t_ui = uitable(fig, ...
     'FontSize', 12, ...
     'ColumnWidth', {220, 235, 250, 250});
 
-% ---------------------------------------------------------
-% LECTURA SERIAL EN TIEMPO REAL
-% ---------------------------------------------------------
+
 s = serialport(port, baudRate);
 configureTerminator(s, "LF");
 flush(s);
@@ -76,11 +70,11 @@ while ishandle(fig)
                     
                     frame_cnt = frame_cnt + 1;
                     if mod(frame_cnt, 2) == 0
-                        % Retardo de grupo del IIR en la frecuencia detectada
+                       
                         gd_iir = grpdelay(b_iir, a_iir, [f_peak, f_peak + 1], Fs);
                         retardo_iir_ms = (gd_iir(1) / Fs) * 1000;
                         
-                        % Relación de velocidad real en el ESP32-S3
+                    
                         ratio_cpu = fir_us / max(iir_us, 0.1);
                         
                         nueva_tabla = { ...
