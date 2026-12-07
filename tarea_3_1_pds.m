@@ -1,6 +1,4 @@
-% =========================================================
-% TAREA 1: TABLA DE ESPECIFICACIONES DEL FILTRO OBJETIVO
-% =========================================================
+
 clear; clc; close all;
 
 Parametro = { ...
@@ -39,11 +37,11 @@ Justificacion_ESP32 = { ...
     'Procesamiento paralelo en float 32-bit (FPU ESP32-S3)' ...
     };
 
-% Mostrar en consola
+
 T_espec = table(Parametro, Especificacion_Objetivo, Justificacion_ESP32);
 disp(T_espec);
 
-% Mostrar ventana con solo la tabla visual
+
 fig = figure('Name', 'Tarea 1: Especificaciones del Filtro Objetivo', ...
     'Color', 'w', 'Position', [150, 200, 1020, 320]);
 
