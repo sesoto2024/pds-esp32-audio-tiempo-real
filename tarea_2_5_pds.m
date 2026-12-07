@@ -13,7 +13,7 @@ delta_f = Fs / N_FFT;
 f_axis = (1:numBins) * delta_f;
 
 
-Sxx = zeros(numBins, numFrames) - 40; % Fondo por defecto en -40 dB
+Sxx = zeros(numBins, numFrames) - 40; 
 
 
 try
