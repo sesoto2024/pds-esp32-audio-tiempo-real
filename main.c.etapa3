@@ -1,0 +1,374 @@
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <stdint.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "driver/i2s_std.h"
+#include "driver/uart.h"
+#include "esp_log.h"
+#include "esp_cpu.h"
+#include "esp_rom_sys.h"
+
+// =========================================================
+// 1. ASIGNACIÓN DE PINES
+// =========================================================
+#define I2S_BCLK          8
+#define I2S_WS            3
+#define I2S_DIN           4
+#define I2S_DOUT          9
+
+// =========================================================
+// 2. CONFIGURACIÓN GENERAL (ESPECTRO HASTA 20 kHz)
+// =========================================================
+#define SAMPLE_RATE       44100   // Nyquist = 22.05 kHz (> 20 kHz)
+#define N_FFT             1024    // df = 44100 / 1024 = 43.07 Hz/bin
+#define HOP_SIZE          2048    // ~21.5 tramas/s para no saturar UART
+#define DMA_BLOCK         256
+#define MAX_CSV_BIN       465     // 465 * 43.07 Hz = 20,026 Hz
+
+// Salida de audio fija cuando AUTO_SWITCH_AUDIO es 0:
+// 0 = BYPASS | 1 = FIR-128 | 2 = IIR-B4
+#define AUDIO_OUT_MODE    1
+
+// 0 = Salida fija según AUDIO_OUT_MODE
+// 1 = Alterna solo cada 3 s en el parlante (BYPASS -> FIR -> IIR)
+#define AUTO_SWITCH_AUDIO 0
+
+// 0 = Monitor serial con métricas en vivo
+// 1 = Volcado CSV para espectrograma en MATLAB (hasta 20 kHz)
+#define SERIAL_MODE       1
+
+#define FC_HZ             1000.0f // Puedes subirlo (ej. 5000.0f) para probar cortes altos
+#define FIR_ORDER         128     // Orden 128 para compensar el aumento de Fs
+#define FIR_TAPS          (FIR_ORDER + 1)
+
+#define MIC_GAIN          2.0f
+#define DC_R              0.995f
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846f
+#endif
+
+static const char *TAG = "ETAPA3_20KHZ";
+
+// Buffers I2S y procesamiento paralelo
+static int32_t i2s_in_buf[DMA_BLOCK];
+static int32_t i2s_out_buf[DMA_BLOCK];
+static float buf_x[DMA_BLOCK];
+static float buf_fir[DMA_BLOCK];
+static float buf_iir[DMA_BLOCK];
+
+// Buffers STFT
+static float ring_x[N_FFT];
+static float ring_fir[N_FFT];
+static float ring_iir[N_FFT];
+static float snap_x[N_FFT];
+static float snap_fir[N_FFT];
+static float snap_iir[N_FFT];
+
+static float window_coeffs[N_FFT];
+static float fft_complex[N_FFT * 2];
+static float mag_db_out[N_FFT / 2];
+static float twiddle_re[N_FFT / 2];
+static float twiddle_im[N_FFT / 2];
+
+static SemaphoreHandle_t frame_ready_sem;
+
+static volatile float m_fir_us = 0.0f;
+static volatile float m_iir_us = 0.0f;
+static volatile int current_audio_mode = AUDIO_OUT_MODE;
+
+static inline float elapsed_us(uint32_t start_cycles) {
+    uint32_t delta = esp_cpu_get_cycle_count() - start_cycles;
+    return (float)delta / (float)esp_rom_get_cpu_ticks_per_us();
+}
+
+// =========================================================
+// 3. FILTROS FIR (HAMMING) E IIR (BUTTERWORTH 4 SOS)
+// =========================================================
+static float fir_h[FIR_TAPS];
+static float fir_delay[FIR_TAPS];
+static int fir_idx = 0;
+
+static void init_fir_hamming_lpf(float fc, float fs) {
+    float wc = 2.0f * (float)M_PI * (fc / fs);
+    int M = FIR_ORDER;
+    float sum = 0.0f;
+    for (int n = 0; n < FIR_TAPS; n++) {
+        float m = (float)n - (float)M / 2.0f;
+        float sinc_val = (m == 0.0f) ? (wc / (float)M_PI) : (sinf(wc * m) / ((float)M_PI * m));
+        float win_val  = 0.54f - 0.46f * cosf((2.0f * (float)M_PI * n) / (float)M);
+        fir_h[n] = sinc_val * win_val;
+        sum += fir_h[n];
+        fir_delay[n] = 0.0f;
+    }
+    for (int n = 0; n < FIR_TAPS; n++) fir_h[n] /= sum;
+}
+
+static inline float process_fir_sample(float x) {
+    fir_delay[fir_idx] = x;
+    float y = 0.0f;
+    int idx = fir_idx;
+    for (int k = 0; k < FIR_TAPS; k++) {
+        y += fir_h[k] * fir_delay[idx];
+        if (--idx < 0) idx = FIR_TAPS - 1;
+    }
+    if (++fir_idx >= FIR_TAPS) fir_idx = 0;
+    return y;
+}
+
+typedef struct {
+    float b0, b1, b2, a1, a2, z1, z2;
+} biquad_t;
+
+static biquad_t iir_sos[2];
+
+static void init_iir_butterworth4_lpf(float fc, float fs) {
+    float K = tanf((float)M_PI * fc / fs);
+    float K2 = K * K;
+    const float d[2] = { 0.76536686f, 1.84775907f };
+    for (int s = 0; s < 2; s++) {
+        float norm = 1.0f / (1.0f + d[s] * K + K2);
+        iir_sos[s].b0 = K2 * norm;
+        iir_sos[s].b1 = 2.0f * iir_sos[s].b0;
+        iir_sos[s].b2 = iir_sos[s].b0;
+        iir_sos[s].a1 = 2.0f * (K2 - 1.0f) * norm;
+        iir_sos[s].a2 = (1.0f - d[s] * K + K2) * norm;
+        iir_sos[s].z1 = 0.0f;
+        iir_sos[s].z2 = 0.0f;
+    }
+}
+
+static inline float process_iir_sample(float x) {
+    float y = x;
+    for (int s = 0; s < 2; s++) {
+        biquad_t *b = &iir_sos[s];
+        float out = b->b0 * y + b->z1;
+        b->z1 = b->b1 * y - b->a1 * out + b->z2;
+        b->z2 = b->b2 * y - b->a2 * out;
+        y = out;
+    }
+    return y;
+}
+
+// =========================================================
+// 4. FFT RADIX-2 Y CÁLCULO DE ESPECTRO
+// =========================================================
+static void init_fft_tables(void) {
+    for (int k = 0; k < N_FFT / 2; k++) {
+        float angle = -2.0f * (float)M_PI * (float)k / (float)N_FFT;
+        twiddle_re[k] = cosf(angle);
+        twiddle_im[k] = sinf(angle);
+    }
+    for (int i = 0; i < N_FFT; i++) {
+        window_coeffs[i] = 0.5f * (1.0f - cosf((2.0f * (float)M_PI * i) / (N_FFT - 1)));
+    }
+}
+
+static void fft_radix2_native(float *data, int n) {
+    int j = 0;
+    for (int i = 0; i < n; i++) {
+        if (i < j) {
+            float tr = data[2 * i], ti = data[2 * i + 1];
+            data[2 * i] = data[2 * j]; data[2 * i + 1] = data[2 * j + 1];
+            data[2 * j] = tr;          data[2 * j + 1] = ti;
+        }
+        int m = n >> 1;
+        while (m >= 1 && j >= m) { j -= m; m >>= 1; }
+        j += m;
+    }
+    for (int s = 1; s < n; s <<= 1) {
+        int m = s << 1, step = n / m;
+        for (int k = 0; k < n; k += m) {
+            for (int j_idx = 0; j_idx < s; j_idx++) {
+                int tw_idx = j_idx * step;
+                float w_r = twiddle_re[tw_idx], w_i = twiddle_im[tw_idx];
+                int idx1 = 2 * (k + j_idx), idx2 = 2 * (k + j_idx + s);
+                float u_r = data[idx2], u_i = data[idx2 + 1];
+                float t_r = w_r * u_r - w_i * u_i;
+                float t_i = w_r * u_i + w_i * u_r;
+                data[idx2]     = data[idx1]     - t_r;
+                data[idx2 + 1] = data[idx1 + 1] - t_i;
+                data[idx1]     += t_r;
+                data[idx1 + 1] += t_i;
+            }
+        }
+    }
+}
+
+static void compute_spectrum_db(const float *frame, float *out_db) {
+    for (int i = 0; i < N_FFT; i++) {
+        fft_complex[2 * i]     = frame[i] * window_coeffs[i];
+        fft_complex[2 * i + 1] = 0.0f;
+    }
+    fft_radix2_native(fft_complex, N_FFT);
+    for (int k = 1; k < N_FFT / 2; k++) {
+        float re = fft_complex[2 * k], im = fft_complex[2 * k + 1];
+        float mag = sqrtf(re * re + im * im) / (N_FFT / 2);
+        out_db[k] = 20.0f * log10f(mag + 1e-6f);
+    }
+}
+
+static void fft_analysis_task(void *arg) {
+    const float delta_f = (float)SAMPLE_RATE / (float)N_FFT;
+    static float db_x[N_FFT / 2], db_fir[N_FFT / 2], db_iir[N_FFT / 2];
+    float s_diff_fir = 0.0f, s_diff_iir = 0.0f, s_diff_both = 0.0f;
+
+    while (1) {
+        if (xSemaphoreTake(frame_ready_sem, portMAX_DELAY) == pdTRUE) {
+            compute_spectrum_db(snap_x, db_x);
+            int peak_bin = 1;
+            float max_db_x = -1000.0f;
+            for (int k = 1; k <= MAX_CSV_BIN; k++) {
+                if (db_x[k] > max_db_x) {
+                    max_db_x = db_x[k];
+                    peak_bin = k;
+                }
+            }
+
+            compute_spectrum_db(snap_fir, db_fir);
+            compute_spectrum_db(snap_iir, db_iir);
+
+            float diff_fir  = db_fir[peak_bin] - max_db_x;
+            float diff_iir  = db_iir[peak_bin] - max_db_x;
+            float diff_both = db_fir[peak_bin] - db_iir[peak_bin];
+
+            s_diff_fir  = 0.80f * s_diff_fir  + 0.20f * diff_fir;
+            s_diff_iir  = 0.80f * s_diff_iir  + 0.20f * diff_iir;
+            s_diff_both = 0.80f * s_diff_both + 0.20f * diff_both;
+
+            float f_peak = peak_bin * delta_f;
+            float diff_us = m_fir_us - m_iir_us;
+
+            int mode = current_audio_mode;
+            const char *out_name = (mode == 0) ? "BYPASS" : ((mode == 1) ? "FIR" : "IIR");
+
+#if SERIAL_MODE == 0
+            static int print_div = 0;
+            if (++print_div >= 5) {
+                printf("[Parlante:%s] Tono:%7.1fHz (In:%4.1fdB) | Dif vs BYPASS -> FIR:%+6.1fdB | IIR:%+6.1fdB | Dif(FIR-IIR):%+6.1fdB || CPU: FIR %5.1fus vs IIR %4.1fus (Dif:%+5.1fus)\n",
+                       out_name, f_peak, max_db_x, s_diff_fir, s_diff_iir, s_diff_both, m_fir_us, m_iir_us, diff_us);
+                print_div = 0;
+            }
+#else
+            const float *csv_src = (mode == 0) ? db_x : ((mode == 1) ? db_fir : db_iir);
+            memcpy(mag_db_out, csv_src, sizeof(mag_db_out));
+            printf("CSV,%.1f", mag_db_out[1]);
+            for (int k = 2; k <= MAX_CSV_BIN; k++) printf(",%.1f", mag_db_out[k]);
+            printf("\n");
+#endif
+        }
+    }
+}
+
+// =========================================================
+// 5. PROGRAMA PRINCIPAL
+// =========================================================
+void app_main(void) {
+    ESP_LOGI(TAG, "Iniciando Etapa 3 (Fs = 44.1 kHz, Rango hasta 20 kHz)");
+
+    // Subir baudrate UART a 921600 para soportar 465 bins en vivo sin frenar el audio
+    fflush(stdout);
+    uart_set_baudrate(UART_NUM_0, 921600);
+
+    init_fir_hamming_lpf(FC_HZ, SAMPLE_RATE);
+    init_iir_butterworth4_lpf(FC_HZ, SAMPLE_RATE);
+    init_fft_tables();
+
+    frame_ready_sem = xSemaphoreCreateBinary();
+    xTaskCreatePinnedToCore(fft_analysis_task, "fft_task", 8192, NULL, 4, NULL, 1);
+
+    i2s_chan_handle_t rx_chan, tx_chan;
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num  = 6;
+    chan_cfg.dma_frame_num = DMA_BLOCK;
+    chan_cfg.auto_clear    = true;
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_chan, &rx_chan));
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = I2S_BCLK,
+            .ws   = I2S_WS,
+            .dout = I2S_DOUT,
+            .din  = I2S_DIN,
+            .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false },
+        },
+    };
+    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_chan, &std_cfg));
+    ESP_ERROR_CHECK(i2s_channel_enable(tx_chan));
+    ESP_ERROR_CHECK(i2s_channel_enable(rx_chan));
+
+    size_t bytes_read, bytes_written;
+    float dc_x1 = 0.0f, dc_y1 = 0.0f;
+    int hop_accum = 0;
+    int block_counter = 0;
+    const int blocks_3s = (int)(3.0f * SAMPLE_RATE / DMA_BLOCK);
+
+    while (1) {
+        if (i2s_channel_read(rx_chan, i2s_in_buf, sizeof(i2s_in_buf), &bytes_read, portMAX_DELAY) != ESP_OK) {
+            continue;
+        }
+        int n = bytes_read / sizeof(int32_t);
+
+#if AUTO_SWITCH_AUDIO == 1
+        if (++block_counter >= blocks_3s) {
+            block_counter = 0;
+            current_audio_mode = (current_audio_mode + 1) % 3;
+        }
+#endif
+
+        for (int i = 0; i < n; i++) {
+            float s = (float)(int16_t)(i2s_in_buf[i] >> 16);
+            float hp = s - dc_x1 + DC_R * dc_y1;
+            dc_x1 = s;
+            dc_y1 = hp;
+            buf_x[i] = hp * MIC_GAIN;
+        }
+
+        uint32_t c0 = esp_cpu_get_cycle_count();
+        for (int i = 0; i < n; i++) buf_fir[i] = process_fir_sample(buf_x[i]);
+        float fir_us = elapsed_us(c0);
+
+        uint32_t c1 = esp_cpu_get_cycle_count();
+        for (int i = 0; i < n; i++) buf_iir[i] = process_iir_sample(buf_x[i]);
+        float iir_us = elapsed_us(c1);
+
+        m_fir_us = 0.85f * m_fir_us + 0.15f * fir_us;
+        m_iir_us = 0.85f * m_iir_us + 0.15f * iir_us;
+
+        memmove(ring_x,   &ring_x[n],   (N_FFT - n) * sizeof(float));
+        memmove(ring_fir, &ring_fir[n], (N_FFT - n) * sizeof(float));
+        memmove(ring_iir, &ring_iir[n], (N_FFT - n) * sizeof(float));
+        memcpy(&ring_x[N_FFT - n],   buf_x,   n * sizeof(float));
+        memcpy(&ring_fir[N_FFT - n], buf_fir, n * sizeof(float));
+        memcpy(&ring_iir[N_FFT - n], buf_iir, n * sizeof(float));
+
+        int mode = current_audio_mode;
+        float *out_src = (mode == 0) ? buf_x : ((mode == 1) ? buf_fir : buf_iir);
+
+        for (int i = 0; i < n; i++) {
+            float y = out_src[i];
+            if (y >  32767.0f) y =  32767.0f;
+            if (y < -32768.0f) y = -32768.0f;
+            i2s_out_buf[i] = ((int32_t)((int16_t)y)) << 16;
+        }
+        i2s_channel_write(tx_chan, i2s_out_buf, n * sizeof(int32_t), &bytes_written, portMAX_DELAY);
+
+        hop_accum += n;
+        if (hop_accum >= HOP_SIZE) {
+            hop_accum = 0;
+            memcpy(snap_x,   ring_x,   sizeof(ring_x));
+            memcpy(snap_fir, ring_fir, sizeof(ring_fir));
+            memcpy(snap_iir, ring_iir, sizeof(ring_iir));
+            xSemaphoreGive(frame_ready_sem);
+        }
+    }
+}
