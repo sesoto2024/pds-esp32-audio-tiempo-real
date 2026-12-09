@@ -1,0 +1,142 @@
+#include <stdio.h>
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/i2s_std.h"
+#include "esp_log.h"
+
+// =========================================================
+// 1. ASIGNACIÓN DE PINES (Relojes compartidos)
+// =========================================================
+#define I2S_BCLK       8  // SCK (Mic) y BCLK (Amp)
+#define I2S_WS         3  // WS (Mic) y LRC (Amp)
+#define I2S_DIN        4  // SD (Mic) -> entrada
+#define I2S_DOUT       9  // DIN (Amp) -> salida
+
+// =========================================================
+// 2. PARÁMETROS DE DSP
+// =========================================================
+#define SAMPLE_RATE    44100
+#define BUFFER_SAMPLES 256
+#define ECHO_DELAY_MS  250
+
+// Para la Tarea 2 (loopback limpio) deja ECHO_GAIN en 0.0f.
+// Para la Tarea 5 (eco), súbelo a 0.35f o 0.4f.
+#define ECHO_GAIN      0.0f    
+
+// Ganancia reducida a 0.5f (-6 dB) para evitar el silbido por acople acústico a 10 cm
+#define MIC_GAIN       0.5f    
+
+#define DC_R           0.995f  // Polo del bloqueador de DC (fc ~ 35 Hz a 44.1 kHz)
+#define LPF_ALPHA      0.45f   // Filtro pasa-bajos suave (~5 kHz) para suprimir silbidos agudos de acople
+
+#define ECHO_BUFFER_SIZE (SAMPLE_RATE * ECHO_DELAY_MS / 1000)
+#define REPORT_BLOCKS    (SAMPLE_RATE / BUFFER_SAMPLES)
+
+static const char *TAG = "ETAPA1_DSP";
+
+static int16_t echo_buffer[ECHO_BUFFER_SIZE];
+static int     echo_index = 0;
+static float   echo_gain  = ECHO_GAIN;
+
+static int32_t in_buf[BUFFER_SAMPLES];
+static int32_t out_buf[BUFFER_SAMPLES];
+
+static inline int16_t clip16(float v, uint32_t *clips) {
+    if (v >  32767.0f) { (*clips)++; return  32767; }
+    if (v < -32768.0f) { (*clips)++; return -32768; }
+    return (int16_t)v;
+}
+
+void app_main(void) {
+    ESP_LOGI(TAG, "Iniciando sistema I2S Full-Duplex (Relojes compartidos)...");
+
+    // Limpiar buffers en RAM para evitar ruidos al encender
+    memset(echo_buffer, 0, sizeof(echo_buffer));
+    memset(in_buf, 0, sizeof(in_buf));
+    memset(out_buf, 0, sizeof(out_buf));
+
+    i2s_chan_handle_t rx_chan;
+    i2s_chan_handle_t tx_chan;
+
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num  = 6;
+    chan_cfg.dma_frame_num = BUFFER_SAMPLES;
+    chan_cfg.auto_clear    = true; // Limpia el buffer DMA automáticamente si ocurre un subdesbordamiento
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_chan, &rx_chan));
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = I2S_BCLK,
+            .ws   = I2S_WS,
+            .dout = I2S_DOUT,
+            .din  = I2S_DIN,
+            .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false },
+        },
+    };
+
+    // Ambos canales (TX y RX) deben usar exactamente la misma máscara (LEFT)
+    // para que el DMA lea y escriba a la misma velocidad (1 muestra de 32 bits por ciclo WS).
+    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_chan, &std_cfg));
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_chan, &std_cfg));
+
+    ESP_ERROR_CHECK(i2s_channel_enable(tx_chan));
+    ESP_ERROR_CHECK(i2s_channel_enable(rx_chan));
+
+    ESP_LOGI(TAG, "I2S OK. Fs: %d Hz, slot 32 bits (RX: LEFT, TX: LEFT), proceso 16 bits", SAMPLE_RATE);
+
+    size_t bytes_read, bytes_written;
+    float dc_x1 = 0.0f, dc_y1 = 0.0f; // Estado del bloqueador de DC
+    float lpf_y1 = 0.0f;              // Estado del atenuador de acople agudo
+    uint32_t clips = 0;
+    int blocks = 0;
+
+    while (1) {
+        if (i2s_channel_read(rx_chan, in_buf, sizeof(in_buf), &bytes_read, portMAX_DELAY) != ESP_OK) {
+            continue;
+        }
+        
+        int n = bytes_read / sizeof(int32_t);
+
+        for (int i = 0; i < n; i++) {
+            // Extraer muestra de 16 bits desde los 32 bits del INMP441
+            int16_t sample16 = (int16_t)(in_buf[i] >> 16);
+            float s = (float)sample16;
+
+            // 1. Bloqueador de DC: y[n] = x[n] - x[n-1] + R*y[n-1]
+            float hp = s - dc_x1 + DC_R * dc_y1;
+            dc_x1 = s;
+            dc_y1 = hp;
+
+            // 2. Suavizado pasa-bajos para cortar la resonancia aguda de acople acústico
+            float lpf = LPF_ALPHA * hp + (1.0f - LPF_ALPHA) * lpf_y1;
+            lpf_y1 = lpf;
+
+            // 3. Control de ganancia y efecto de eco (convolución LTI)
+            int16_t x = clip16(lpf * MIC_GAIN, &clips);
+            int16_t d = echo_buffer[echo_index];
+            int16_t y = clip16(x + echo_gain * d, &clips);
+
+            echo_buffer[echo_index] = x;
+            echo_index = (echo_index + 1) % ECHO_BUFFER_SIZE;
+
+            // Empaquetar nuevamente en los 16 bits superiores del marco de 32 bits
+            out_buf[i] = ((int32_t)y) << 16;
+        }
+
+        i2s_channel_write(tx_chan, out_buf, n * sizeof(int32_t), &bytes_written, portMAX_DELAY);
+
+        if (++blocks >= REPORT_BLOCKS) {
+            if (clips > 0) {
+                ESP_LOGW(TAG, "Saturación: %lu muestras recortadas en el último segundo", (unsigned long)clips);
+            }
+            clips = 0;
+            blocks = 0;
+        }
+    }
+}
